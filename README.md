@@ -1,0 +1,27 @@
+# BTC Receiver
+
+BTC の板・約定データ収集専用。
+
+## いまの役割
+
+- `bin/start_receiver.sh` で receiver を起動する
+- `bin/monitor_receiver.sh` / `bin/ensure_receiver.sh` で監視する
+- `bin/discord_webhook_setup.sh` で必要な alert webhook を作成・再設定する
+- `vendor/orderflow_pack/run_receiver.sh` が実処理
+- `data/live/*.jsonl` と `logs/receiver.log` が主な運用対象
+
+## 互換用に残してあるもの
+
+- `bin/run_orderflow*.sh`
+- `bin/run_tpo*.sh`
+- `bin/send_orderflow*.sh`
+- `bin/send_tpo*.sh`
+- `bin/report_runtime_status.sh`
+
+これらは旧統合版からの残りで、receiver の主機能ではありません。
+
+## 起動例
+
+```bash
+./bin/start_receiver.sh
+```
