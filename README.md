@@ -10,17 +10,6 @@ BTC の板・約定データ収集専用。
 - `vendor/orderflow_pack/run_receiver.sh` が実処理
 - `data/live/*.jsonl` と `logs/receiver.log` が主な運用対象
 
-## 主な出力
-
-- `data/live/live_book.jsonl`
-- `data/live/live_book_bucketed.jsonl`
-- `data/live/live_trades.jsonl`
-- `data/live/live_trades_compact.jsonl`
-- `data/live/live_features_1s.jsonl`
-- `logs/receiver.log`
-
-`live_features_1s.jsonl` には、板の偏り・売買偏り・追加板/キャンセル板・スプレッド・microprice・短期ボラなどの判断用特徴量を 1 秒ごとに保存します。
-
 ## 互換用に残してあるもの
 
 - `bin/run_orderflow*.sh`
