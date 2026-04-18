@@ -249,7 +249,7 @@ function bestAsk() {
       qty = q;
     }
   }
-  return Number.isFinite(min) ? [null, null] : [min, qty];
+  return Number.isFinite(min) ? [min, qty] : [null, null];
 }
 
 function depthWindowNotional(side, mid, bps = 10) {
