@@ -17,9 +17,12 @@ BTC の板・約定データ収集専用。
 - `data/live/live_trades.jsonl`
 - `data/live/live_trades_compact.jsonl`
 - `data/live/live_features_1s.jsonl`
+- `data/live/live_oi.jsonl`
 - `logs/receiver.log`
 
-`live_features_1s.jsonl` には、板の偏り・売買偏り・追加板/キャンセル板・スプレッド・microprice・短期ボラなどの判断用特徴量を 1 秒ごとに保存します。
+`live_features_1s.jsonl` には、板の偏り・売買偏り・追加板/キャンセル板・スプレッド・microprice・短期ボラに加え、最新 OI とその変化量を 1 秒ごとに保存します。
+
+`live_oi.jsonl` には、定期取得した OI の生値、変化量、変化率、推定 notional、鮮度を保存します。
 
 ## 互換用に残してあるもの
 
