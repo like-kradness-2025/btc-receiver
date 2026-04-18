@@ -82,6 +82,7 @@ const bookBucketOutFile = arg('bookBucketOut', '');
 const tradeOutFile = arg('tradeOut', '');
 const tradeCompactOutFile = arg('tradeCompactOut', '');
 const featureOutFile = arg('featureOut', '');
+const oiOutFile = arg('oiOut', '');
 const healthOutFile = arg('healthOut', '');
 const alertWebhook = arg('alertWebhook', process.env.DISCORD_ALERT_WEBHOOK || '');
 const alertCooldownSec = Number(arg('alertCooldownSec', '20'));
@@ -94,6 +95,7 @@ const btHorizonSec = Number(arg('btHorizonSec', '5'));
 const bucketSizeUsd = Number(arg('bucketSizeUsd', '10'));
 const bookWriteEverySec = Math.max(5, Number(arg('bookWriteEverySec', '120')));
 const featureWriteEverySec = Math.max(1, Number(arg('featureWriteEverySec', '1')));
+const oiPollEverySec = Math.max(2, Number(arg('oiPollEverySec', '5')));
 const rawTopLevelsToSave = Math.max(50, Number(arg('rawTopLevels', '200')));
 const trimCheckEverySec = Number(arg('trimCheckEverySec', '120'));
 const loopEveryMs = Math.max(500, Number(arg('loopEveryMs', '1000')));
@@ -113,6 +115,7 @@ const maxBookBucketBytes = Math.floor(Number(arg('maxBookBucketMB', '2048')) * 1
 const maxTradeBytes = Math.floor(Number(arg('maxTradeMB', '1536')) * 1024 * 1024);
 const maxTradeCompactBytes = Math.floor(Number(arg('maxTradeCompactMB', '512')) * 1024 * 1024);
 const maxFeatureBytes = Math.floor(Number(arg('maxFeatureMB', '512')) * 1024 * 1024);
+const maxOiBytes = Math.floor(Number(arg('maxOiMB', '256')) * 1024 * 1024);
 const tradeCompactIntervalSec = Math.max(10, Number(arg('tradeCompactIntervalSec', '60')));
 const tradeCompactPriceBucketUsd = Number(arg('tradeCompactPriceBucketUsd', '10'));
 
@@ -123,10 +126,12 @@ const bookBucketStream = createAppendStream(bookBucketOutFile);
 const tradeStream = createAppendStream(tradeOutFile);
 const tradeCompactStream = createAppendStream(tradeCompactOutFile);
 const featureStream = createAppendStream(featureOutFile);
+const oiStream = createAppendStream(oiOutFile);
 
 const DEPTH_WS = `wss://fstream.binance.com/ws/${symbol}@depth@100ms`;
 const TRADE_WS = `wss://fstream.binance.com/ws/${symbol}@aggTrade`;
 const SNAPSHOT_URL = `https://fapi.binance.com/fapi/v1/depth?symbol=${symbol.toUpperCase()}&limit=1000`;
+const OI_URL = `https://fapi.binance.com/fapi/v1/openInterest?symbol=${symbol.toUpperCase()}`;
 
 const state = {
   lastUpdateId: 0,
@@ -158,6 +163,16 @@ const state = {
   lastHealthWriteAt: 0,
   reconnecting: false,
   resyncReasons: [],
+  oi: {
+    value: null,
+    prevValue: null,
+    delta: null,
+    deltaPct: null,
+    notionalUsd: null,
+    sourceTsMs: null,
+    observedTsMs: null,
+    fetchErrorCount: 0,
+  },
   bt: {
     horizonSec: btHorizonSec,
     queue: [],
@@ -176,6 +191,7 @@ let tradeSocket;
 let stopTimer;
 let loopTimer;
 let watchTimer;
+let oiTimer;
 let lastTrimCheckMs = 0;
 let depthReconnectTimer = null;
 let tradeReconnectTimer = null;
@@ -203,6 +219,9 @@ function safeWriteHealth(reason = '') {
     depthBuffer: state.depthBuffer.length,
     lastDepthMsgAt: state.lastDepthMsgAt ? new Date(state.lastDepthMsgAt).toISOString() : null,
     lastTradeMsgAt: state.lastTradeMsgAt ? new Date(state.lastTradeMsgAt).toISOString() : null,
+    oiObservedAt: state.oi.observedTsMs ? new Date(state.oi.observedTsMs).toISOString() : null,
+    oiSourceAt: state.oi.sourceTsMs ? new Date(state.oi.sourceTsMs).toISOString() : null,
+    oiFetchErrorCount: state.oi.fetchErrorCount,
     resyncCount1m: state.resyncReasons.length,
     reason,
   };
@@ -469,6 +488,52 @@ async function sendAlert(message) {
   }
 }
 
+async function pollOpenInterest() {
+  try {
+    const observedTsMs = Date.now();
+    const res = await fetch(OI_URL);
+    if (!res.ok) throw new Error(`openInterest http ${res.status}`);
+    const data = await res.json();
+    const value = Number(data?.openInterest);
+    if (!Number.isFinite(value)) throw new Error('openInterest parse failed');
+
+    const prevValue = state.oi.value;
+    const delta = Number.isFinite(prevValue) ? value - prevValue : null;
+    const deltaPct = Number.isFinite(prevValue) && prevValue !== 0 ? delta / prevValue : null;
+    const [bb] = bestBid();
+    const [ba] = bestAsk();
+    const mid = bb && ba ? (bb + ba) / 2 : null;
+    const notionalUsd = mid ? value * mid : null;
+    const sourceTsMs = Number.isFinite(Number(data?.time)) ? Number(data.time) : observedTsMs;
+
+    state.oi.prevValue = prevValue;
+    state.oi.value = value;
+    state.oi.delta = delta;
+    state.oi.deltaPct = deltaPct;
+    state.oi.notionalUsd = notionalUsd;
+    state.oi.sourceTsMs = sourceTsMs;
+    state.oi.observedTsMs = observedTsMs;
+    state.oi.fetchErrorCount = 0;
+
+    if (oiOutFile) {
+      writeLine(oiStream, oiOutFile, JSON.stringify({
+        ts: new Date(observedTsMs).toISOString(),
+        symbol: symbol.toUpperCase(),
+        sourceTag,
+        oi: value,
+        oi_delta: delta,
+        oi_delta_pct: deltaPct,
+        oi_notional_usd: notionalUsd,
+        oi_source_ts: new Date(sourceTsMs).toISOString(),
+        oi_age_ms: observedTsMs - sourceTsMs,
+      }));
+    }
+  } catch (e) {
+    state.oi.fetchErrorCount += 1;
+    console.error('[oi] poll failed', e.message);
+  }
+}
+
 function enforceStorageCapMaybe(nowMs) {
   if (nowMs - lastTrimCheckMs < trimCheckEverySec * 1000) return;
   lastTrimCheckMs = nowMs;
@@ -482,6 +547,7 @@ function enforceStorageCapMaybe(nowMs) {
     { name: 'trade', path: tradeOutFile, cap: maxTradeBytes },
     { name: 'tradeCompact', path: tradeCompactOutFile, cap: maxTradeCompactBytes },
     { name: 'feature', path: featureOutFile, cap: maxFeatureBytes },
+    { name: 'oi', path: oiOutFile, cap: maxOiBytes },
   ].filter((x) => !!x.path && Number.isFinite(x.cap) && x.cap > 0);
 
   for (const s of specs) {
@@ -490,7 +556,6 @@ function enforceStorageCapMaybe(nowMs) {
     trimFileToTailBytes(s.path, Math.floor(s.cap * ratio));
   }
 }
-
 
 function compactMinuteKey(tsMs, side, price) {
   const bucketMs = tradeCompactIntervalSec * 1000;
@@ -558,6 +623,7 @@ function computeAndFlush() {
   const vwap = tradeNotionalTotal > 0
     ? tradeNotionalTotal / Math.max(state.tradeBuyQty + state.tradeSellQty, 1e-9)
     : mid;
+  const oiAgeMs = state.oi.observedTsMs ? nowMs - state.oi.observedTsMs : null;
 
   if (nowMs - state.lastBookWriteMs >= bookWriteEverySec * 1000) {
     const bookRawRow = {
@@ -621,6 +687,13 @@ function computeAndFlush() {
       trade_count_window: state.tradeCount,
       large_trade_count_window: largeTradeCount,
       vwap_window: vwap,
+      oi: state.oi.value,
+      oi_delta: state.oi.delta,
+      oi_delta_pct: state.oi.deltaPct,
+      oi_notional_usd: state.oi.notionalUsd,
+      oi_source_ts: state.oi.sourceTsMs ? new Date(state.oi.sourceTsMs).toISOString() : null,
+      oi_age_ms: oiAgeMs,
+      oi_fetch_error_count: state.oi.fetchErrorCount,
       last_depth_age_ms: state.lastDepthMsgAt ? nowMs - state.lastDepthMsgAt : null,
       last_trade_age_ms: state.lastTradeMsgAt ? nowMs - state.lastTradeMsgAt : null,
       resync_count_1m: state.resyncReasons.length,
@@ -629,6 +702,7 @@ function computeAndFlush() {
       realized_vol_window_bps: midStats.realizedVolWindowBps,
       window_sec: featureWriteEverySec,
       mid_window_sec: midWindowSec,
+      oi_poll_every_sec: oiPollEverySec,
       large_trade_min_notional: largeTradeMinNotional,
     }));
     state.lastFeatureWriteMs = nowMs;
@@ -672,7 +746,6 @@ function handleDepth(msg) {
       void resyncDepth(reason);
       return;
     }
-    // Tolerant mode for parallel-run stability: accept latest delta instead of resync storm.
     safeWriteHealth('tolerated-gap');
   }
 
@@ -844,6 +917,7 @@ function shutdown() {
   try { flushTradeCompact(Date.now(), true); } catch {}
   if (depthReconnectTimer) clearTimeout(depthReconnectTimer);
   if (tradeReconnectTimer) clearTimeout(tradeReconnectTimer);
+  if (oiTimer) clearInterval(oiTimer);
   try { depthSocket?.close(); } catch {}
   try { tradeSocket?.close(); } catch {}
   if (loopTimer) clearInterval(loopTimer);
@@ -856,6 +930,7 @@ function shutdown() {
   try { tradeStream?.end(); } catch {}
   try { tradeCompactStream?.end(); } catch {}
   try { featureStream?.end(); } catch {}
+  try { oiStream?.end(); } catch {}
   safeWriteHealth('shutdown');
   process.exit(0);
 }
@@ -866,6 +941,11 @@ process.on('SIGTERM', shutdown);
 connectDepth();
 connectTrade();
 await initSnapshotAndSync();
+await pollOpenInterest();
+
+oiTimer = setInterval(() => {
+  void pollOpenInterest();
+}, oiPollEverySec * 1000);
 
 loopTimer = setInterval(() => {
   if (state.bookReady) computeAndFlush();
