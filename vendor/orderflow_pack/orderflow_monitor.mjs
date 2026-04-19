@@ -81,8 +81,6 @@ const bookRawOutFile = arg('bookRawOut', '');
 const bookBucketOutFile = arg('bookBucketOut', '');
 const tradeOutFile = arg('tradeOut', '');
 const tradeCompactOutFile = arg('tradeCompactOut', '');
-const featureOutFile = arg('featureOut', '');
-const oiOutFile = arg('oiOut', '');
 const healthOutFile = arg('healthOut', '');
 const alertWebhook = arg('alertWebhook', process.env.DISCORD_ALERT_WEBHOOK || '');
 const alertCooldownSec = Number(arg('alertCooldownSec', '20'));
@@ -94,19 +92,15 @@ const absorptionMinTrades = Number(arg('absorptionMinTrades', '5'));
 const btHorizonSec = Number(arg('btHorizonSec', '5'));
 const bucketSizeUsd = Number(arg('bucketSizeUsd', '10'));
 const bookWriteEverySec = Math.max(5, Number(arg('bookWriteEverySec', '120')));
-const featureWriteEverySec = Math.max(1, Number(arg('featureWriteEverySec', '1')));
-const oiPollEverySec = Math.max(2, Number(arg('oiPollEverySec', '5')));
 const rawTopLevelsToSave = Math.max(50, Number(arg('rawTopLevels', '200')));
 const trimCheckEverySec = Number(arg('trimCheckEverySec', '120'));
-const loopEveryMs = Math.max(500, Number(arg('loopEveryMs', '1000')));
+const loopEveryMs = Math.max(500, Number(arg('loopEveryMs', '2000')));
 const enableBookRaw = arg('enableBookRaw', bookRawOutFile ? '0' : '0') === '1';
 const trimTargetRatio = Number(arg('trimTargetRatio', '0.85'));
 const staleDepthMs = Math.max(1500, Number(arg('staleDepthMs', '5000')));
 const staleTradeMs = Math.max(1500, Number(arg('staleTradeMs', '7000')));
 const maxResyncPerMin = Math.max(1, Number(arg('maxResyncPerMin', '6')));
 const strictSeq = arg('strictSeq', '0') === '1';
-const midWindowSec = Math.max(5, Number(arg('midWindowSec', '5')));
-const largeTradeMinNotional = Number(arg('largeTradeMinNotional', '100000'));
 
 const maxOutBytes = Math.floor(Number(arg('maxOutMB', '256')) * 1024 * 1024);
 const maxBookBytes = Math.floor(Number(arg('maxBookMB', '512')) * 1024 * 1024);
@@ -114,8 +108,6 @@ const maxBookRawBytes = Math.floor(Number(arg('maxBookRawMB', '1536')) * 1024 * 
 const maxBookBucketBytes = Math.floor(Number(arg('maxBookBucketMB', '2048')) * 1024 * 1024);
 const maxTradeBytes = Math.floor(Number(arg('maxTradeMB', '1536')) * 1024 * 1024);
 const maxTradeCompactBytes = Math.floor(Number(arg('maxTradeCompactMB', '512')) * 1024 * 1024);
-const maxFeatureBytes = Math.floor(Number(arg('maxFeatureMB', '512')) * 1024 * 1024);
-const maxOiBytes = Math.floor(Number(arg('maxOiMB', '256')) * 1024 * 1024);
 const tradeCompactIntervalSec = Math.max(10, Number(arg('tradeCompactIntervalSec', '60')));
 const tradeCompactPriceBucketUsd = Number(arg('tradeCompactPriceBucketUsd', '10'));
 
@@ -125,13 +117,10 @@ const bookRawStream = createAppendStream(bookRawOutFile);
 const bookBucketStream = createAppendStream(bookBucketOutFile);
 const tradeStream = createAppendStream(tradeOutFile);
 const tradeCompactStream = createAppendStream(tradeCompactOutFile);
-const featureStream = createAppendStream(featureOutFile);
-const oiStream = createAppendStream(oiOutFile);
 
 const DEPTH_WS = `wss://fstream.binance.com/ws/${symbol}@depth@100ms`;
 const TRADE_WS = `wss://fstream.binance.com/ws/${symbol}@aggTrade`;
 const SNAPSHOT_URL = `https://fapi.binance.com/fapi/v1/depth?symbol=${symbol.toUpperCase()}&limit=1000`;
-const OI_URL = `https://fapi.binance.com/fapi/v1/openInterest?symbol=${symbol.toUpperCase()}`;
 
 const state = {
   lastUpdateId: 0,
@@ -143,8 +132,6 @@ const state = {
   prevBestBid: null,
   prevBestAsk: null,
   prevMid: null,
-  lastFeatureWriteMs: 0,
-  midHistory: [],
   ofi: 0,
   addNotional: 0,
   cancelNotional: 0,
@@ -163,16 +150,6 @@ const state = {
   lastHealthWriteAt: 0,
   reconnecting: false,
   resyncReasons: [],
-  oi: {
-    value: null,
-    prevValue: null,
-    delta: null,
-    deltaPct: null,
-    notionalUsd: null,
-    sourceTsMs: null,
-    observedTsMs: null,
-    fetchErrorCount: 0,
-  },
   bt: {
     horizonSec: btHorizonSec,
     queue: [],
@@ -191,7 +168,6 @@ let tradeSocket;
 let stopTimer;
 let loopTimer;
 let watchTimer;
-let oiTimer;
 let lastTrimCheckMs = 0;
 let depthReconnectTimer = null;
 let tradeReconnectTimer = null;
@@ -219,9 +195,6 @@ function safeWriteHealth(reason = '') {
     depthBuffer: state.depthBuffer.length,
     lastDepthMsgAt: state.lastDepthMsgAt ? new Date(state.lastDepthMsgAt).toISOString() : null,
     lastTradeMsgAt: state.lastTradeMsgAt ? new Date(state.lastTradeMsgAt).toISOString() : null,
-    oiObservedAt: state.oi.observedTsMs ? new Date(state.oi.observedTsMs).toISOString() : null,
-    oiSourceAt: state.oi.sourceTsMs ? new Date(state.oi.sourceTsMs).toISOString() : null,
-    oiFetchErrorCount: state.oi.fetchErrorCount,
     resyncCount1m: state.resyncReasons.length,
     reason,
   };
@@ -283,11 +256,6 @@ function depthWindowNotional(side, mid, bps = 10) {
   return total;
 }
 
-function imbalanceRatio(a, b) {
-  const denom = a + b;
-  return denom > 0 ? (a - b) / denom : 0;
-}
-
 function topLevels(side, n = 40) {
   const arr = [...(side === 'bid' ? state.bids : state.asks).entries()];
   arr.sort((a, b) => (side === 'bid' ? b[0] - a[0] : a[0] - b[0]));
@@ -310,43 +278,6 @@ function aggregateToBuckets(side, mid, bucketSize = 10) {
 
   const arr = [...out.entries()].sort((a, b) => (side === 'bid' ? b[0] - a[0] : a[0] - b[0]));
   return Object.fromEntries(arr.map(([k, v]) => [String(k), v]));
-}
-
-function pushMidSample(nowMs, mid) {
-  state.midHistory.push({ tsMs: nowMs, mid });
-  const cutoffMs = nowMs - midWindowSec * 1000;
-  while (state.midHistory.length && state.midHistory[0].tsMs < cutoffMs) state.midHistory.shift();
-}
-
-function midWindowStats(mid) {
-  const hist = state.midHistory;
-  if (!hist.length) {
-    return { midMoveWindowBps: 0, midRangeWindowBps: 0, realizedVolWindowBps: 0 };
-  }
-
-  const firstMid = hist[0]?.mid || mid;
-  let high = -Infinity;
-  let low = Infinity;
-  let ss = 0;
-  let n = 0;
-
-  for (let i = 0; i < hist.length; i++) {
-    const sample = hist[i];
-    if (sample.mid > high) high = sample.mid;
-    if (sample.mid < low) low = sample.mid;
-    if (i > 0) {
-      const prev = hist[i - 1];
-      const retBps = ((sample.mid / prev.mid) - 1) * 10000;
-      ss += retBps * retBps;
-      n += 1;
-    }
-  }
-
-  return {
-    midMoveWindowBps: firstMid ? ((mid / firstMid) - 1) * 10000 : 0,
-    midRangeWindowBps: low > 0 ? ((high - low) / low) * 10000 : 0,
-    realizedVolWindowBps: n > 0 ? Math.sqrt(ss / n) : 0,
-  };
 }
 
 function applyDepthEvent(msg) {
@@ -488,52 +419,6 @@ async function sendAlert(message) {
   }
 }
 
-async function pollOpenInterest() {
-  try {
-    const observedTsMs = Date.now();
-    const res = await fetch(OI_URL);
-    if (!res.ok) throw new Error(`openInterest http ${res.status}`);
-    const data = await res.json();
-    const value = Number(data?.openInterest);
-    if (!Number.isFinite(value)) throw new Error('openInterest parse failed');
-
-    const prevValue = state.oi.value;
-    const delta = Number.isFinite(prevValue) ? value - prevValue : null;
-    const deltaPct = Number.isFinite(prevValue) && prevValue !== 0 ? delta / prevValue : null;
-    const [bb] = bestBid();
-    const [ba] = bestAsk();
-    const mid = bb && ba ? (bb + ba) / 2 : null;
-    const notionalUsd = mid ? value * mid : null;
-    const sourceTsMs = Number.isFinite(Number(data?.time)) ? Number(data.time) : observedTsMs;
-
-    state.oi.prevValue = prevValue;
-    state.oi.value = value;
-    state.oi.delta = delta;
-    state.oi.deltaPct = deltaPct;
-    state.oi.notionalUsd = notionalUsd;
-    state.oi.sourceTsMs = sourceTsMs;
-    state.oi.observedTsMs = observedTsMs;
-    state.oi.fetchErrorCount = 0;
-
-    if (oiOutFile) {
-      writeLine(oiStream, oiOutFile, JSON.stringify({
-        ts: new Date(observedTsMs).toISOString(),
-        symbol: symbol.toUpperCase(),
-        sourceTag,
-        oi: value,
-        oi_delta: delta,
-        oi_delta_pct: deltaPct,
-        oi_notional_usd: notionalUsd,
-        oi_source_ts: new Date(sourceTsMs).toISOString(),
-        oi_age_ms: observedTsMs - sourceTsMs,
-      }));
-    }
-  } catch (e) {
-    state.oi.fetchErrorCount += 1;
-    console.error('[oi] poll failed', e.message);
-  }
-}
-
 function enforceStorageCapMaybe(nowMs) {
   if (nowMs - lastTrimCheckMs < trimCheckEverySec * 1000) return;
   lastTrimCheckMs = nowMs;
@@ -546,8 +431,6 @@ function enforceStorageCapMaybe(nowMs) {
     { name: 'bookBucket', path: bookBucketOutFile, cap: maxBookBucketBytes },
     { name: 'trade', path: tradeOutFile, cap: maxTradeBytes },
     { name: 'tradeCompact', path: tradeCompactOutFile, cap: maxTradeCompactBytes },
-    { name: 'feature', path: featureOutFile, cap: maxFeatureBytes },
-    { name: 'oi', path: oiOutFile, cap: maxOiBytes },
   ].filter((x) => !!x.path && Number.isFinite(x.cap) && x.cap > 0);
 
   for (const s of specs) {
@@ -556,6 +439,7 @@ function enforceStorageCapMaybe(nowMs) {
     trimFileToTailBytes(s.path, Math.floor(s.cap * ratio));
   }
 }
+
 
 function compactMinuteKey(tsMs, side, price) {
   const bucketMs = tradeCompactIntervalSec * 1000;
@@ -590,40 +474,14 @@ function flushTradeCompact(nowMs, force = false) {
 }
 
 function computeAndFlush() {
-  const [bb, bbQty] = bestBid();
-  const [ba, baQty] = bestAsk();
+  const [bb] = bestBid();
+  const [ba] = bestAsk();
   if (!bb || !ba || ba <= bb) return;
 
   const nowMs = Date.now();
   const mid = (bb + ba) / 2;
   const ts = new Date(nowMs).toISOString();
   const symbolUpper = symbol.toUpperCase();
-
-  pushMidSample(nowMs, mid);
-  const midStats = midWindowStats(mid);
-
-  const spread = ba - bb;
-  const spreadBps = mid > 0 ? (spread / mid) * 10000 : 0;
-  const micropriceDenom = bbQty + baQty;
-  const microprice = micropriceDenom > 0 ? ((ba * bbQty) + (bb * baQty)) / micropriceDenom : mid;
-  const micropriceOffsetBps = mid > 0 ? ((microprice / mid) - 1) * 10000 : 0;
-
-  const depthBid5 = depthWindowNotional('bid', mid, 5);
-  const depthAsk5 = depthWindowNotional('ask', mid, 5);
-  const depthBid10 = depthWindowNotional('bid', mid, 10);
-  const depthAsk10 = depthWindowNotional('ask', mid, 10);
-  const depthBid25 = depthWindowNotional('bid', mid, 25);
-  const depthAsk25 = depthWindowNotional('ask', mid, 25);
-
-  const tradeNotionalTotal = state.tradeBuyNotional + state.tradeSellNotional;
-  const netAddCancelNotional = state.addNotional - state.cancelNotional;
-  const tradeImbalanceNotional = imbalanceRatio(state.tradeBuyNotional, state.tradeSellNotional);
-  const tradeImbalanceQty = imbalanceRatio(state.tradeBuyQty, state.tradeSellQty);
-  const largeTradeCount = state.tradeEvents.filter((t) => t.notional >= largeTradeMinNotional).length;
-  const vwap = tradeNotionalTotal > 0
-    ? tradeNotionalTotal / Math.max(state.tradeBuyQty + state.tradeSellQty, 1e-9)
-    : mid;
-  const oiAgeMs = state.oi.observedTsMs ? nowMs - state.oi.observedTsMs : null;
 
   if (nowMs - state.lastBookWriteMs >= bookWriteEverySec * 1000) {
     const bookRawRow = {
@@ -650,64 +508,6 @@ function computeAndFlush() {
     if (bookBucketOutFile) writeLine(bookBucketStream, bookBucketOutFile, JSON.stringify(bookBucketRow));
     state.lastBookWriteMs = nowMs;
   }
-
-  if (featureOutFile && nowMs - state.lastFeatureWriteMs >= featureWriteEverySec * 1000) {
-    writeLine(featureStream, featureOutFile, JSON.stringify({
-      ts,
-      symbol: symbolUpper,
-      sourceTag,
-      mid,
-      spread,
-      spread_bps: spreadBps,
-      best_bid: bb,
-      best_bid_qty: bbQty,
-      best_ask: ba,
-      best_ask_qty: baQty,
-      microprice,
-      microprice_offset_bps: micropriceOffsetBps,
-      depth_bid_notional_5bps: depthBid5,
-      depth_ask_notional_5bps: depthAsk5,
-      depth_bid_notional_10bps: depthBid10,
-      depth_ask_notional_10bps: depthAsk10,
-      depth_bid_notional_25bps: depthBid25,
-      depth_ask_notional_25bps: depthAsk25,
-      book_imbalance_5bps: imbalanceRatio(depthBid5, depthAsk5),
-      book_imbalance_10bps: imbalanceRatio(depthBid10, depthAsk10),
-      book_imbalance_25bps: imbalanceRatio(depthBid25, depthAsk25),
-      add_notional_window: state.addNotional,
-      cancel_notional_window: state.cancelNotional,
-      net_add_cancel_notional_window: netAddCancelNotional,
-      buy_qty_window: state.tradeBuyQty,
-      sell_qty_window: state.tradeSellQty,
-      buy_notional_window: state.tradeBuyNotional,
-      sell_notional_window: state.tradeSellNotional,
-      net_trade_notional_window: state.tradeBuyNotional - state.tradeSellNotional,
-      trade_imbalance_notional_window: tradeImbalanceNotional,
-      trade_imbalance_qty_window: tradeImbalanceQty,
-      trade_count_window: state.tradeCount,
-      large_trade_count_window: largeTradeCount,
-      vwap_window: vwap,
-      oi: state.oi.value,
-      oi_delta: state.oi.delta,
-      oi_delta_pct: state.oi.deltaPct,
-      oi_notional_usd: state.oi.notionalUsd,
-      oi_source_ts: state.oi.sourceTsMs ? new Date(state.oi.sourceTsMs).toISOString() : null,
-      oi_age_ms: oiAgeMs,
-      oi_fetch_error_count: state.oi.fetchErrorCount,
-      last_depth_age_ms: state.lastDepthMsgAt ? nowMs - state.lastDepthMsgAt : null,
-      last_trade_age_ms: state.lastTradeMsgAt ? nowMs - state.lastTradeMsgAt : null,
-      resync_count_1m: state.resyncReasons.length,
-      mid_move_window_bps: midStats.midMoveWindowBps,
-      mid_range_window_bps: midStats.midRangeWindowBps,
-      realized_vol_window_bps: midStats.realizedVolWindowBps,
-      window_sec: featureWriteEverySec,
-      mid_window_sec: midWindowSec,
-      oi_poll_every_sec: oiPollEverySec,
-      large_trade_min_notional: largeTradeMinNotional,
-    }));
-    state.lastFeatureWriteMs = nowMs;
-  }
-
   flushTradeCompact(nowMs);
 
   if (tradeOutFile && state.tradeEvents.length) {
@@ -717,15 +517,12 @@ function computeAndFlush() {
   enforceStorageCapMaybe(nowMs);
   safeWriteHealth();
 
-  state.addNotional = 0;
-  state.cancelNotional = 0;
   state.tradeBuyQty = 0;
   state.tradeSellQty = 0;
   state.tradeBuyNotional = 0;
   state.tradeSellNotional = 0;
   state.tradeCount = 0;
   state.tradeEvents = [];
-  state.prevMid = mid;
 }
 
 function handleDepth(msg) {
@@ -746,6 +543,7 @@ function handleDepth(msg) {
       void resyncDepth(reason);
       return;
     }
+    // Tolerant mode for parallel-run stability: accept latest delta instead of resync storm.
     safeWriteHealth('tolerated-gap');
   }
 
@@ -917,7 +715,6 @@ function shutdown() {
   try { flushTradeCompact(Date.now(), true); } catch {}
   if (depthReconnectTimer) clearTimeout(depthReconnectTimer);
   if (tradeReconnectTimer) clearTimeout(tradeReconnectTimer);
-  if (oiTimer) clearInterval(oiTimer);
   try { depthSocket?.close(); } catch {}
   try { tradeSocket?.close(); } catch {}
   if (loopTimer) clearInterval(loopTimer);
@@ -929,8 +726,6 @@ function shutdown() {
   try { bookBucketStream?.end(); } catch {}
   try { tradeStream?.end(); } catch {}
   try { tradeCompactStream?.end(); } catch {}
-  try { featureStream?.end(); } catch {}
-  try { oiStream?.end(); } catch {}
   safeWriteHealth('shutdown');
   process.exit(0);
 }
@@ -941,11 +736,6 @@ process.on('SIGTERM', shutdown);
 connectDepth();
 connectTrade();
 await initSnapshotAndSync();
-await pollOpenInterest();
-
-oiTimer = setInterval(() => {
-  void pollOpenInterest();
-}, oiPollEverySec * 1000);
 
 loopTimer = setInterval(() => {
   if (state.bookReady) computeAndFlush();
