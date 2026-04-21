@@ -142,12 +142,20 @@ const state = {
   depthBuffer: [],
   prevBestBid: null,
   prevBestAsk: null,
+  prevBestBidQty: null,
+  prevBestAskQty: null,
   prevMid: null,
+  prevDepthBid5: null,
+  prevDepthAsk5: null,
   lastFeatureWriteMs: 0,
   midHistory: [],
   ofi: 0,
   addNotional: 0,
   cancelNotional: 0,
+  addBidNotional: 0,
+  addAskNotional: 0,
+  cancelBidNotional: 0,
+  cancelAskNotional: 0,
   tradeBuyQty: 0,
   tradeSellQty: 0,
   tradeBuyNotional: 0,
@@ -240,8 +248,15 @@ function setLevel(side, priceStr, qtyStr) {
 
   const delta = q - prev;
   const notionalDelta = Math.abs(delta * p);
-  if (delta > 0) state.addNotional += notionalDelta;
-  else if (delta < 0) state.cancelNotional += notionalDelta;
+  if (delta > 0) {
+    state.addNotional += notionalDelta;
+    if (side === 'b') state.addBidNotional += notionalDelta;
+    else state.addAskNotional += notionalDelta;
+  } else if (delta < 0) {
+    state.cancelNotional += notionalDelta;
+    if (side === 'b') state.cancelBidNotional += notionalDelta;
+    else state.cancelAskNotional += notionalDelta;
+  }
 
   if (q === 0) book.delete(p);
   else book.set(p, q);
@@ -617,6 +632,8 @@ function computeAndFlush() {
 
   const tradeNotionalTotal = state.tradeBuyNotional + state.tradeSellNotional;
   const netAddCancelNotional = state.addNotional - state.cancelNotional;
+  const netBidAddCancelNotional = state.addBidNotional - state.cancelBidNotional;
+  const netAskAddCancelNotional = state.addAskNotional - state.cancelAskNotional;
   const tradeImbalanceNotional = imbalanceRatio(state.tradeBuyNotional, state.tradeSellNotional);
   const tradeImbalanceQty = imbalanceRatio(state.tradeBuyQty, state.tradeSellQty);
   const largeTradeCount = state.tradeEvents.filter((t) => t.notional >= largeTradeMinNotional).length;
@@ -624,6 +641,10 @@ function computeAndFlush() {
     ? tradeNotionalTotal / Math.max(state.tradeBuyQty + state.tradeSellQty, 1e-9)
     : mid;
   const oiAgeMs = state.oi.observedTsMs ? nowMs - state.oi.observedTsMs : null;
+  const bestBidQtyDelta = Number.isFinite(state.prevBestBidQty) ? bbQty - state.prevBestBidQty : null;
+  const bestAskQtyDelta = Number.isFinite(state.prevBestAskQty) ? baQty - state.prevBestAskQty : null;
+  const depthBid5Delta = Number.isFinite(state.prevDepthBid5) ? depthBid5 - state.prevDepthBid5 : null;
+  const depthAsk5Delta = Number.isFinite(state.prevDepthAsk5) ? depthAsk5 - state.prevDepthAsk5 : null;
 
   if (nowMs - state.lastBookWriteMs >= bookWriteEverySec * 1000) {
     const bookRawRow = {
@@ -663,6 +684,8 @@ function computeAndFlush() {
       best_bid_qty: bbQty,
       best_ask: ba,
       best_ask_qty: baQty,
+      best_bid_qty_delta_window: bestBidQtyDelta,
+      best_ask_qty_delta_window: bestAskQtyDelta,
       microprice,
       microprice_offset_bps: micropriceOffsetBps,
       depth_bid_notional_5bps: depthBid5,
@@ -671,12 +694,22 @@ function computeAndFlush() {
       depth_ask_notional_10bps: depthAsk10,
       depth_bid_notional_25bps: depthBid25,
       depth_ask_notional_25bps: depthAsk25,
+      depth_bid_notional_5bps_delta_window: depthBid5Delta,
+      depth_ask_notional_5bps_delta_window: depthAsk5Delta,
       book_imbalance_5bps: imbalanceRatio(depthBid5, depthAsk5),
       book_imbalance_10bps: imbalanceRatio(depthBid10, depthAsk10),
       book_imbalance_25bps: imbalanceRatio(depthBid25, depthAsk25),
       add_notional_window: state.addNotional,
       cancel_notional_window: state.cancelNotional,
+      add_bid_notional_window: state.addBidNotional,
+      add_ask_notional_window: state.addAskNotional,
+      cancel_bid_notional_window: state.cancelBidNotional,
+      cancel_ask_notional_window: state.cancelAskNotional,
       net_add_cancel_notional_window: netAddCancelNotional,
+      net_bid_add_cancel_notional_window: netBidAddCancelNotional,
+      net_ask_add_cancel_notional_window: netAskAddCancelNotional,
+      bid_replenish_notional_window: netBidAddCancelNotional,
+      ask_replenish_notional_window: netAskAddCancelNotional,
       buy_qty_window: state.tradeBuyQty,
       sell_qty_window: state.tradeSellQty,
       buy_notional_window: state.tradeBuyNotional,
@@ -719,12 +752,22 @@ function computeAndFlush() {
 
   state.addNotional = 0;
   state.cancelNotional = 0;
+  state.addBidNotional = 0;
+  state.addAskNotional = 0;
+  state.cancelBidNotional = 0;
+  state.cancelAskNotional = 0;
   state.tradeBuyQty = 0;
   state.tradeSellQty = 0;
   state.tradeBuyNotional = 0;
   state.tradeSellNotional = 0;
   state.tradeCount = 0;
   state.tradeEvents = [];
+  state.prevBestBid = bb;
+  state.prevBestAsk = ba;
+  state.prevBestBidQty = bbQty;
+  state.prevBestAskQty = baQty;
+  state.prevDepthBid5 = depthBid5;
+  state.prevDepthAsk5 = depthAsk5;
   state.prevMid = mid;
 }
 
