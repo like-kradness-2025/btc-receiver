@@ -129,7 +129,7 @@ const featureStream = createAppendStream(featureOutFile);
 const oiStream = createAppendStream(oiOutFile);
 
 const DEPTH_WS = `wss://fstream.binance.com/ws/${symbol}@depth@100ms`;
-const TRADE_WS = `wss://fstream.binance.com/ws/${symbol}@aggTrade`;
+const TRADE_WS = `wss://fstream.binance.com/ws/${symbol}@trade`;
 const SNAPSHOT_URL = `https://fapi.binance.com/fapi/v1/depth?symbol=${symbol.toUpperCase()}&limit=1000`;
 const OI_URL = `https://fapi.binance.com/fapi/v1/openInterest?symbol=${symbol.toUpperCase()}`;
 
