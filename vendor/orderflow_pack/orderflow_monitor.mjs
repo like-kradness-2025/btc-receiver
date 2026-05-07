@@ -81,6 +81,8 @@ const bookRawOutFile = arg('bookRawOut', '');
 const bookBucketOutFile = arg('bookBucketOut', '');
 const tradeOutFile = arg('tradeOut', '');
 const tradeCompactOutFile = arg('tradeCompactOut', '');
+const liquidationOutFile = arg('liquidationOut', '');
+const forceOrderOutFile = arg('forceOrderOut', '');
 const featureOutFile = arg('featureOut', '');
 const oiOutFile = arg('oiOut', '');
 const healthOutFile = arg('healthOut', '');
@@ -125,11 +127,15 @@ const bookRawStream = createAppendStream(bookRawOutFile);
 const bookBucketStream = createAppendStream(bookBucketOutFile);
 const tradeStream = createAppendStream(tradeOutFile);
 const tradeCompactStream = createAppendStream(tradeCompactOutFile);
+const liquidationStream = createAppendStream(liquidationOutFile);
+const forceOrderStream = createAppendStream(forceOrderOutFile);
 const featureStream = createAppendStream(featureOutFile);
 const oiStream = createAppendStream(oiOutFile);
 
 const DEPTH_WS = `wss://fstream.binance.com/ws/${symbol}@depth@100ms`;
-const TRADE_WS = `wss://fstream.binance.com/ws/${symbol}@aggTrade`;
+const TRADE_WS = `wss://fstream.binance.com/ws/${symbol}@trade`;
+const LIQUIDATION_WS = `wss://fstream.binance.com/ws/${symbol}@liquidation`;
+const FORCEORDER_WS = `wss://fstream.binance.com/ws/${symbol}@forceOrder`;
 const SNAPSHOT_URL = `https://fapi.binance.com/fapi/v1/depth?symbol=${symbol.toUpperCase()}&limit=1000`;
 const OI_URL = `https://fapi.binance.com/fapi/v1/openInterest?symbol=${symbol.toUpperCase()}`;
 
@@ -163,11 +169,33 @@ const state = {
   tradeCount: 0,
   tradeEvents: [],
   tradeCompact: new Map(),
+  liquidationBuyQty: 0,
+  liquidationSellQty: 0,
+  liquidationBuyNotional: 0,
+  liquidationSellNotional: 0,
+  liquidationBuyCount: 0,
+  liquidationSellCount: 0,
+  forceOrderBuyQty: 0,
+  forceOrderSellQty: 0,
+  forceOrderBuyNotional: 0,
+  forceOrderSellNotional: 0,
+  forceOrderBuyCount: 0,
+  forceOrderSellCount: 0,
+  liquidationEvents: [],
+  forceOrderEvents: [],
+  liquidationCompact: new Map(),
+  forceOrderCompact: new Map(),
+  liquidationConnected: false,
+  forceOrderConnected: false,
   startedAt: Date.now(),
   lastAlertAt: 0,
   lastBookWriteMs: 0,
   lastDepthMsgAt: 0,
   lastTradeMsgAt: 0,
+  liquidationLastMsgAt: 0,
+  forceOrderLastMsgAt: 0,
+  liquidationWriteStats: { buyQty: 0, sellQty: 0, buyNotional: 0, sellNotional: 0, buyCount: 0, sellCount: 0 },
+  forceOrderWriteStats: { buyQty: 0, sellQty: 0, buyNotional: 0, sellNotional: 0, buyCount: 0, sellCount: 0 },
   lastHealthWriteAt: 0,
   reconnecting: false,
   resyncReasons: [],
@@ -196,6 +224,8 @@ const state = {
 
 let depthSocket;
 let tradeSocket;
+let liquidationSocket;
+let forceOrderSocket;
 let stopTimer;
 let loopTimer;
 let watchTimer;
@@ -203,11 +233,17 @@ let oiTimer;
 let lastTrimCheckMs = 0;
 let depthReconnectTimer = null;
 let tradeReconnectTimer = null;
+let liquidationReconnectTimer = null;
+let forceOrderReconnectTimer = null;
 let isShuttingDown = false;
 let depthSocketSeq = 0;
 let activeDepthSeq = 0;
 let tradeSocketSeq = 0;
 let activeTradeSeq = 0;
+let liquidationSocketSeq = 0;
+let activeLiquidationSeq = 0;
+let forceOrderSocketSeq = 0;
+let activeForceOrderSeq = 0;
 let resyncInFlight = false;
 let lastResyncAt = 0;
 
@@ -227,6 +263,12 @@ function safeWriteHealth(reason = '') {
     depthBuffer: state.depthBuffer.length,
     lastDepthMsgAt: state.lastDepthMsgAt ? new Date(state.lastDepthMsgAt).toISOString() : null,
     lastTradeMsgAt: state.lastTradeMsgAt ? new Date(state.lastTradeMsgAt).toISOString() : null,
+    liquidationConnected: state.liquidationConnected,
+    liquidationLastMsgAt: state.liquidationLastMsgAt ? new Date(state.liquidationLastMsgAt).toISOString() : null,
+    forceOrderConnected: state.forceOrderConnected,
+    forceOrderLastMsgAt: state.forceOrderLastMsgAt ? new Date(state.forceOrderLastMsgAt).toISOString() : null,
+    liquidationWriteStats: state.liquidationWriteStats,
+    forceOrderWriteStats: state.forceOrderWriteStats,
     oiObservedAt: state.oi.observedTsMs ? new Date(state.oi.observedTsMs).toISOString() : null,
     oiSourceAt: state.oi.sourceTsMs ? new Date(state.oi.sourceTsMs).toISOString() : null,
     oiFetchErrorCount: state.oi.fetchErrorCount,
@@ -747,6 +789,43 @@ function computeAndFlush() {
     for (const t of state.tradeEvents) writeLine(tradeStream, tradeOutFile, JSON.stringify({ ...t, sourceTag }));
   }
 
+  const liquidationSummary = {
+    buyQty: state.liquidationBuyQty,
+    sellQty: state.liquidationSellQty,
+    buyNotional: state.liquidationBuyNotional,
+    sellNotional: state.liquidationSellNotional,
+    buyCount: state.liquidationBuyCount,
+    sellCount: state.liquidationSellCount,
+  };
+  const forceOrderSummary = {
+    buyQty: state.forceOrderBuyQty,
+    sellQty: state.forceOrderSellQty,
+    buyNotional: state.forceOrderBuyNotional,
+    sellNotional: state.forceOrderSellNotional,
+    buyCount: state.forceOrderBuyCount,
+    sellCount: state.forceOrderSellCount,
+  };
+  state.liquidationWriteStats = liquidationSummary;
+  state.forceOrderWriteStats = forceOrderSummary;
+  if (liquidationOutFile) {
+    writeLine(liquidationStream, liquidationOutFile, JSON.stringify({
+      ts,
+      symbol: symbolUpper,
+      sourceTag,
+      ...liquidationSummary,
+      interval_sec: 1,
+    }));
+  }
+  if (forceOrderOutFile) {
+    writeLine(forceOrderStream, forceOrderOutFile, JSON.stringify({
+      ts,
+      symbol: symbolUpper,
+      sourceTag,
+      ...forceOrderSummary,
+      interval_sec: 1,
+    }));
+  }
+
   enforceStorageCapMaybe(nowMs);
   safeWriteHealth();
 
@@ -762,6 +841,20 @@ function computeAndFlush() {
   state.tradeSellNotional = 0;
   state.tradeCount = 0;
   state.tradeEvents = [];
+  state.liquidationBuyQty = 0;
+  state.liquidationSellQty = 0;
+  state.liquidationBuyNotional = 0;
+  state.liquidationSellNotional = 0;
+  state.liquidationBuyCount = 0;
+  state.liquidationSellCount = 0;
+  state.forceOrderBuyQty = 0;
+  state.forceOrderSellQty = 0;
+  state.forceOrderBuyNotional = 0;
+  state.forceOrderSellNotional = 0;
+  state.forceOrderBuyCount = 0;
+  state.forceOrderSellCount = 0;
+  state.liquidationEvents = [];
+  state.forceOrderEvents = [];
   state.prevBestBid = bb;
   state.prevBestAsk = ba;
   state.prevBestBidQty = bbQty;
@@ -847,6 +940,71 @@ function handleTrade(msg) {
   state.tradeCompact.set(compactKey, prev);
 }
 
+function getForceOrderSide(msg) {
+  const order = msg?.o || msg?.order || msg;
+  const side = String(order?.S || order?.side || order?.ps || '').toLowerCase();
+  if (side === 'buy' || side === 'sell') return side;
+  return order?.m ? 'sell' : 'buy';
+}
+
+function getForceOrderOrder(msg) {
+  return msg?.o || msg?.order || msg || {};
+}
+
+function normalizeForcedOrderMessage(msg, source) {
+  const order = getForceOrderOrder(msg);
+  const side = getForceOrderSide(msg);
+  const price = Number(order?.p ?? order?.ap ?? order?.price ?? 0);
+  const qty = Number(order?.q ?? order?.q ?? order?.origQty ?? order?.quantity ?? order?.l ?? 0);
+  const notional = price * qty;
+  const tsMs = Number(order?.T ?? msg?.T ?? msg?.E ?? Date.now());
+  return {
+    ts: new Date(Number.isFinite(tsMs) ? tsMs : Date.now()).toISOString(),
+    ts_ms: Number.isFinite(tsMs) ? tsMs : Date.now(),
+    symbol: String(order?.s || msg?.s || symbol).toUpperCase(),
+    sourceTag,
+    source,
+    side,
+    price,
+    qty,
+    notional,
+    status: order?.X || order?.status || null,
+    order_type: order?.o || order?.ot || order?.type || null,
+    raw: msg,
+  };
+}
+
+function recordForcedOrder(statePrefix, row) {
+  const qtyKey = `${statePrefix}${row.side === 'buy' ? 'Buy' : 'Sell'}Qty`;
+  const notionalKey = `${statePrefix}${row.side === 'buy' ? 'Buy' : 'Sell'}Notional`;
+  const countKey = `${statePrefix}${row.side === 'buy' ? 'Buy' : 'Sell'}Count`;
+  state[qtyKey] += row.qty;
+  state[notionalKey] += row.notional;
+  state[countKey] += 1;
+}
+
+function appendForcedOrderEvent(statePrefix, listName, compactName, row, stream, outFile) {
+  state[listName].push(row);
+  const compactKey = `${Math.floor(row.ts_ms / 1000)}|${row.side}|${Math.round(row.price / 10) * 10}`;
+  const prev = state[compactName].get(compactKey) || {
+    tsMs: Math.floor(row.ts_ms / 1000) * 1000,
+    symbol: row.symbol,
+    side: row.side,
+    qty_sum: 0,
+    notional_sum: 0,
+    trade_count: 0,
+    min_price: row.price,
+    max_price: row.price,
+  };
+  prev.qty_sum += row.qty;
+  prev.notional_sum += row.notional;
+  prev.trade_count += 1;
+  prev.min_price = Math.min(prev.min_price, row.price);
+  prev.max_price = Math.max(prev.max_price, row.price);
+  state[compactName].set(compactKey, prev);
+  if (outFile) writeLine(stream, outFile, JSON.stringify(row));
+}
+
 import { WebSocket } from 'ws';
 
 function connectDepth() {
@@ -927,6 +1085,66 @@ function connectTrade() {
   };
 }
 
+function connectForcedOrder(kind, url, socketRefSetter, timerRefGetter, timerRefSetter, seqRefGetter, seqRefSetter, statePrefix, listName, compactName, outFile, stream) {
+  const seq = seqRefSetter();
+  const ws = new WebSocket(url);
+  socketRefSetter(ws);
+  if (timerRefGetter()) {
+    clearTimeout(timerRefGetter());
+    timerRefSetter(null);
+  }
+
+  ws.onopen = () => {
+    if (seq !== seqRefGetter()) return;
+    state[`${kind}LastMsgAt`] = 0;
+    state[`${kind}Connected`] = true;
+    console.error(`[${kind}] connected`);
+  };
+
+  ws.onmessage = (ev) => {
+    if (seq !== seqRefGetter()) return;
+    try {
+      const msg = JSON.parse(ev.data.toString());
+      const row = normalizeForcedOrderMessage(msg, kind);
+      state[`${kind}LastMsgAt`] = Date.now();
+      recordForcedOrder(statePrefix, row);
+      appendForcedOrderEvent(statePrefix, listName, compactName, row, stream, outFile);
+    } catch (e) {
+      console.error(`[${kind}] parse`, e.message);
+    }
+  };
+
+  ws.onclose = () => {
+    if (seq !== seqRefGetter()) return;
+    if (isShuttingDown) return;
+    if (timerRefGetter()) clearTimeout(timerRefGetter());
+    state[`${kind}Connected`] = false;
+    console.error(`[${kind}] closed, reconnecting in 1s`);
+    timerRefSetter(setTimeout(() => {
+      if (!isShuttingDown && seq === seqRefGetter()) {
+        connectForcedOrder(kind, url, socketRefSetter, timerRefGetter, timerRefSetter, seqRefGetter, seqRefSetter, statePrefix, listName, compactName, outFile, stream);
+      }
+    }, 1000));
+  };
+
+  ws.onerror = (e) => {
+    if (seq !== seqRefGetter()) return;
+    console.error(`[${kind}] error`, e.message || e.type || e);
+  };
+}
+
+function connectLiquidation() {
+  const seq = ++liquidationSocketSeq;
+  activeLiquidationSeq = seq;
+  return connectForcedOrder('liquidation', LIQUIDATION_WS, (ws) => { liquidationSocket = ws; }, () => liquidationReconnectTimer, (v) => { liquidationReconnectTimer = v; }, () => activeLiquidationSeq, () => seq, 'liquidation', 'liquidationEvents', 'liquidationCompact', liquidationOutFile, liquidationStream);
+}
+
+function connectForceOrder() {
+  const seq = ++forceOrderSocketSeq;
+  activeForceOrderSeq = seq;
+  return connectForcedOrder('forceOrder', FORCEORDER_WS, (ws) => { forceOrderSocket = ws; }, () => forceOrderReconnectTimer, (v) => { forceOrderReconnectTimer = v; }, () => activeForceOrderSeq, () => seq, 'forceOrder', 'forceOrderEvents', 'forceOrderCompact', forceOrderOutFile, forceOrderStream);
+}
+
 function reconnectTrade(reason) {
   if (isShuttingDown) return;
   if (tradeReconnectTimer) {
@@ -953,16 +1171,37 @@ function watchdog() {
     reconnectTrade(`stale ${now - state.lastTradeMsgAt}ms`);
     safeWriteHealth('trade-reconnect');
   }
+  if (state.liquidationLastMsgAt && now - state.liquidationLastMsgAt > staleTradeMs) {
+    if (!isShuttingDown && !liquidationReconnectTimer) {
+      console.error(`[liquidation] stale ${now - state.liquidationLastMsgAt}ms`);
+      if (typeof liquidationSocket?.terminate === 'function') liquidationSocket.terminate(); else liquidationSocket?.close();
+      liquidationReconnectTimer = setTimeout(() => { if (!isShuttingDown) connectLiquidation(); }, 1000);
+    }
+  }
+  if (state.forceOrderLastMsgAt && now - state.forceOrderLastMsgAt > staleTradeMs) {
+    if (!isShuttingDown && !forceOrderReconnectTimer) {
+      console.error(`[forceOrder] stale ${now - state.forceOrderLastMsgAt}ms`);
+      if (typeof forceOrderSocket?.terminate === 'function') forceOrderSocket.terminate(); else forceOrderSocket?.close();
+      forceOrderReconnectTimer = setTimeout(() => { if (!isShuttingDown) connectForceOrder(); }, 1000);
+    }
+  }
 }
+
 
 function shutdown() {
   isShuttingDown = true;
   try { flushTradeCompact(Date.now(), true); } catch {}
   if (depthReconnectTimer) clearTimeout(depthReconnectTimer);
   if (tradeReconnectTimer) clearTimeout(tradeReconnectTimer);
+  if (liquidationReconnectTimer) clearTimeout(liquidationReconnectTimer);
+  if (forceOrderReconnectTimer) clearTimeout(forceOrderReconnectTimer);
   if (oiTimer) clearInterval(oiTimer);
+  state.liquidationConnected = false;
+  state.forceOrderConnected = false;
   try { depthSocket?.close(); } catch {}
   try { tradeSocket?.close(); } catch {}
+  try { liquidationSocket?.close(); } catch {}
+  try { forceOrderSocket?.close(); } catch {}
   if (loopTimer) clearInterval(loopTimer);
   if (watchTimer) clearInterval(watchTimer);
   if (stopTimer) clearTimeout(stopTimer);
@@ -972,6 +1211,8 @@ function shutdown() {
   try { bookBucketStream?.end(); } catch {}
   try { tradeStream?.end(); } catch {}
   try { tradeCompactStream?.end(); } catch {}
+  try { liquidationStream?.end(); } catch {}
+  try { forceOrderStream?.end(); } catch {}
   try { featureStream?.end(); } catch {}
   try { oiStream?.end(); } catch {}
   safeWriteHealth('shutdown');
@@ -983,6 +1224,8 @@ process.on('SIGTERM', shutdown);
 
 connectDepth();
 connectTrade();
+connectLiquidation();
+connectForceOrder();
 await initSnapshotAndSync();
 await pollOpenInterest();
 
