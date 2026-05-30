@@ -81,6 +81,7 @@ const bookRawOutFile = arg('bookRawOut', '');
 const bookBucketOutFile = arg('bookBucketOut', '');
 const tradeOutFile = arg('tradeOut', '');
 const tradeCompactOutFile = arg('tradeCompactOut', '');
+const tradeCompact1OutFile = arg('tradeCompact1Out', '');
 const liquidationOutFile = arg('liquidationOut', '');
 const forceOrderOutFile = arg('forceOrderOut', '');
 const featureOutFile = arg('featureOut', '');
@@ -116,10 +117,12 @@ const maxBookRawBytes = Math.floor(Number(arg('maxBookRawMB', '1536')) * 1024 * 
 const maxBookBucketBytes = Math.floor(Number(arg('maxBookBucketMB', '2048')) * 1024 * 1024);
 const maxTradeBytes = Math.floor(Number(arg('maxTradeMB', '1536')) * 1024 * 1024);
 const maxTradeCompactBytes = Math.floor(Number(arg('maxTradeCompactMB', '512')) * 1024 * 1024);
+const maxTradeCompact1Bytes = Math.floor(Number(arg('maxTradeCompact1MB', '256')) * 1024 * 1024);
 const maxFeatureBytes = Math.floor(Number(arg('maxFeatureMB', '512')) * 1024 * 1024);
 const maxOiBytes = Math.floor(Number(arg('maxOiMB', '256')) * 1024 * 1024);
 const tradeCompactIntervalSec = Math.max(10, Number(arg('tradeCompactIntervalSec', '60')));
 const tradeCompactPriceBucketUsd = Number(arg('tradeCompactPriceBucketUsd', '10'));
+const tradeCompact1PriceBucketUsd = 1;
 
 const outStream = createAppendStream(outFile);
 const bookStream = createAppendStream(bookOutFile);
@@ -127,6 +130,7 @@ const bookRawStream = createAppendStream(bookRawOutFile);
 const bookBucketStream = createAppendStream(bookBucketOutFile);
 const tradeStream = createAppendStream(tradeOutFile);
 const tradeCompactStream = createAppendStream(tradeCompactOutFile);
+const tradeCompact1Stream = createAppendStream(tradeCompact1OutFile);
 const liquidationStream = createAppendStream(liquidationOutFile);
 const forceOrderStream = createAppendStream(forceOrderOutFile);
 const featureStream = createAppendStream(featureOutFile);
@@ -169,6 +173,7 @@ const state = {
   tradeCount: 0,
   tradeEvents: [],
   tradeCompact: new Map(),
+  tradeCompact1: new Map(),
   liquidationBuyQty: 0,
   liquidationSellQty: 0,
   liquidationBuyNotional: 0,
@@ -603,6 +608,7 @@ function enforceStorageCapMaybe(nowMs) {
     { name: 'bookBucket', path: bookBucketOutFile, cap: maxBookBucketBytes },
     { name: 'trade', path: tradeOutFile, cap: maxTradeBytes },
     { name: 'tradeCompact', path: tradeCompactOutFile, cap: maxTradeCompactBytes },
+    { name: 'tradeCompact1', path: tradeCompact1OutFile, cap: maxTradeCompact1Bytes },
     { name: 'feature', path: featureOutFile, cap: maxFeatureBytes },
     { name: 'oi', path: oiOutFile, cap: maxOiBytes },
   ].filter((x) => !!x.path && Number.isFinite(x.cap) && x.cap > 0);
@@ -618,6 +624,13 @@ function compactMinuteKey(tsMs, side, price) {
   const bucketMs = tradeCompactIntervalSec * 1000;
   const bucketTsMs = Math.floor(tsMs / bucketMs) * bucketMs;
   const priceBucket = Math.round(price / tradeCompactPriceBucketUsd) * tradeCompactPriceBucketUsd;
+  return `${bucketTsMs}|${side}|${priceBucket.toFixed(2)}`;
+}
+
+function compactMinuteKey1(tsMs, side, price) {
+  const bucketMs = tradeCompactIntervalSec * 1000;
+  const bucketTsMs = Math.floor(tsMs / bucketMs) * bucketMs;
+  const priceBucket = Math.round(price / tradeCompact1PriceBucketUsd) * tradeCompact1PriceBucketUsd;
   return `${bucketTsMs}|${side}|${priceBucket.toFixed(2)}`;
 }
 
@@ -643,6 +656,31 @@ function flushTradeCompact(nowMs, force = false) {
       low_price: row.low_price,
     }));
     state.tradeCompact.delete(key);
+  }
+}
+
+function flushTradeCompact1(nowMs, force = false) {
+  if (!tradeCompact1OutFile || state.tradeCompact1.size === 0) return;
+  const cutoffBucketMs = Math.floor(nowMs / (tradeCompactIntervalSec * 1000)) * (tradeCompactIntervalSec * 1000);
+  for (const [key, row] of [...state.tradeCompact1.entries()]) {
+    if (!force && row.bucketTsMs >= cutoffBucketMs) continue;
+    writeLine(tradeCompact1Stream, tradeCompact1OutFile, JSON.stringify({
+      ts: new Date(row.bucketTsMs).toISOString(),
+      symbol: row.symbol,
+      side: row.side,
+      intervalSec: tradeCompactIntervalSec,
+      priceBucketUsd: tradeCompact1PriceBucketUsd,
+      price_bucket: row.price_bucket,
+      qty_sum: row.qty_sum,
+      notional_sum: row.notional_sum,
+      trade_count: row.trade_count,
+      max_qty: row.max_qty,
+      max_notional: row.max_notional,
+      vwap_price: row.notional_sum / Math.max(row.qty_sum, 1e-9),
+      high_price: row.high_price,
+      low_price: row.low_price,
+    }));
+    state.tradeCompact1.delete(key);
   }
 }
 
@@ -784,6 +822,7 @@ function computeAndFlush() {
   }
 
   flushTradeCompact(nowMs);
+  flushTradeCompact1(nowMs);
 
   if (tradeOutFile && state.tradeEvents.length) {
     for (const t of state.tradeEvents) writeLine(tradeStream, tradeOutFile, JSON.stringify({ ...t, sourceTag }));
@@ -938,6 +977,30 @@ function handleTrade(msg) {
   prev.high_price = Math.max(prev.high_price, price);
   prev.low_price = Math.min(prev.low_price, price);
   state.tradeCompact.set(compactKey, prev);
+
+  const compactKey1 = compactMinuteKey1(tradeTsMs, side, price);
+  const priceBucket1 = Math.round(price / tradeCompact1PriceBucketUsd) * tradeCompact1PriceBucketUsd;
+  const prev1 = state.tradeCompact1.get(compactKey1) || {
+    bucketTsMs: Math.floor(tradeTsMs / (tradeCompactIntervalSec * 1000)) * (tradeCompactIntervalSec * 1000),
+    symbol: tradeSymbol,
+    side,
+    price_bucket: priceBucket1,
+    qty_sum: 0,
+    notional_sum: 0,
+    trade_count: 0,
+    max_qty: 0,
+    max_notional: 0,
+    high_price: price,
+    low_price: price,
+  };
+  prev1.qty_sum += qty;
+  prev1.notional_sum += notional;
+  prev1.trade_count += 1;
+  prev1.max_qty = Math.max(prev1.max_qty, qty);
+  prev1.max_notional = Math.max(prev1.max_notional, notional);
+  prev1.high_price = Math.max(prev1.high_price, price);
+  prev1.low_price = Math.min(prev1.low_price, price);
+  state.tradeCompact1.set(compactKey1, prev1);
 }
 
 function getForceOrderSide(msg) {
@@ -1191,6 +1254,7 @@ function watchdog() {
 function shutdown() {
   isShuttingDown = true;
   try { flushTradeCompact(Date.now(), true); } catch {}
+  try { flushTradeCompact1(Date.now(), true); } catch {}
   if (depthReconnectTimer) clearTimeout(depthReconnectTimer);
   if (tradeReconnectTimer) clearTimeout(tradeReconnectTimer);
   if (liquidationReconnectTimer) clearTimeout(liquidationReconnectTimer);
@@ -1211,6 +1275,7 @@ function shutdown() {
   try { bookBucketStream?.end(); } catch {}
   try { tradeStream?.end(); } catch {}
   try { tradeCompactStream?.end(); } catch {}
+  try { tradeCompact1Stream?.end(); } catch {}
   try { liquidationStream?.end(); } catch {}
   try { forceOrderStream?.end(); } catch {}
   try { featureStream?.end(); } catch {}
