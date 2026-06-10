@@ -16,6 +16,8 @@ artifacts/
 logs/
 runtime/
 output/
+node_modules/
+btc-orderheatmap/
 vendor/**/node_modules/
 vendor/**/__pycache__/
 dist/
