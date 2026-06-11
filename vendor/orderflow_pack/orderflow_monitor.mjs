@@ -9,31 +9,39 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import { once } from 'node:events';
 
 function arg(name, def = '') {
   const p = process.argv.find((a) => a.startsWith(`--${name}=`));
   return p ? p.split('=').slice(1).join('=') : def;
 }
 
-function createAppendStream(filePath) {
+function createJsonlSink(filePath) {
   if (!filePath) return null;
   try {
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
   } catch {}
   try {
-    return fs.createWriteStream(filePath, { flags: 'a' });
+    return new JsonlAppendSink(filePath);
   } catch (e) {
-    console.error(`[io] stream open failed: ${filePath} :: ${e.message}`);
+    console.error(`[io] sink open failed: ${filePath} :: ${e.message}`);
     return null;
   }
 }
 
-function writeLine(stream, filePath, line) {
-  if (!filePath) return;
-  if (stream) {
-    stream.write(line + '\n');
-  } else {
-    fs.appendFileSync(filePath, line + '\n');
+function writeLine(sink, filePath, line) {
+  if (sink && typeof sink.writeLine === 'function') {
+    sink.writeLine(line);
+    return;
+  }
+  if (sink && typeof sink.write === 'function') {
+    sink.write(line + '\n');
+    return;
+  }
+  if (filePath) {
+    try {
+      fs.appendFileSync(filePath, line + '\n');
+    } catch {}
   }
 }
 
@@ -69,6 +77,121 @@ function trimFileToTailBytes(path, keepBytes) {
     fs.writeFileSync(path, buf.subarray(from));
   } finally {
     fs.closeSync(fd);
+  }
+}
+
+// ── JsonlAppendSink ─────────────────────────────────────────────────
+const WRITE_HWM_BYTES = 4 * 1024 * 1024;
+const BATCH_MAX_BYTES = 1 * 1024 * 1024;
+const DEFAULT_FLUSH_MS = 1000;
+
+class JsonlAppendSink {
+  constructor(filePath, {
+    highWaterMark = WRITE_HWM_BYTES,
+    flushEveryMs = DEFAULT_FLUSH_MS,
+    maxBatchBytes = BATCH_MAX_BYTES,
+  } = {}) {
+    this.filePath = filePath;
+    this.maxBatchBytes = maxBatchBytes;
+    this.pending = [];
+    this.pendingBytes = 0;
+    this.draining = false;
+    this.closed = false;
+    this.writeErrors = 0;
+    this.backpressureCount = 0;
+
+    this.stream = fs.createWriteStream(filePath, {
+      flags: 'a',
+      encoding: 'utf8',
+      highWaterMark,
+    });
+
+    this.stream.on('error', (err) => {
+      this.writeErrors++;
+      console.error(`[jsonl-sink:error] ${filePath}:`, err.message);
+    });
+
+    this.timer = setInterval(() => {
+      this.flush();
+    }, flushEveryMs);
+
+    this.timer.unref();
+  }
+
+  writeLine(line) {
+    if (this.closed) return;
+    const s = line.endsWith('\n') ? line : line + '\n';
+    this.pending.push(s);
+    this.pendingBytes += Buffer.byteLength(s);
+    if (this.pendingBytes >= this.maxBatchBytes) {
+      this.flush();
+    }
+  }
+
+  writeObject(obj) {
+    this.writeLine(JSON.stringify(obj));
+  }
+
+  flush() {
+    if (this.closed || this.draining || this.pendingBytes <= 0) return;
+    let bytes = 0;
+    let n = 0;
+    while (n < this.pending.length && bytes < this.maxBatchBytes) {
+      bytes += Buffer.byteLength(this.pending[n]);
+      n++;
+    }
+    const chunk = this.pending.splice(0, n).join('');
+    this.pendingBytes -= bytes;
+    const ok = this.stream.write(chunk);
+    if (!ok) {
+      this.draining = true;
+      this.backpressureCount++;
+      this.stream.once('drain', () => {
+        this.draining = false;
+        this.flush();
+      });
+    } else if (this.pendingBytes >= this.maxBatchBytes) {
+      setImmediate(() => this.flush());
+    }
+  }
+
+  stats() {
+    return {
+      pendingLines: this.pending.length,
+      pendingBytes: this.pendingBytes,
+      draining: this.draining,
+      backpressureCount: this.backpressureCount,
+      writeErrors: this.writeErrors,
+      writableLength: this.stream.writableLength,
+      writableHighWaterMark: this.stream.writableHighWaterMark,
+    };
+  }
+
+  async close(timeoutMs = 3000) {
+    this.closed = true;
+    clearInterval(this.timer);
+    const deadline = Date.now() + timeoutMs;
+    while (this.pendingBytes > 0 && Date.now() < deadline) {
+      this.flush();
+      if (this.draining) {
+        const race = await Promise.race([
+          once(this.stream, 'drain').then(() => 'drain'),
+          new Promise((r) => setTimeout(() => r('timeout'), deadline - Date.now())),
+        ]);
+        if (race === 'timeout') break;
+      } else {
+        await new Promise((r) => setImmediate(r));
+      }
+    }
+    await Promise.race([
+      new Promise((resolve, reject) => {
+        this.stream.end((err) => {
+          if (err) reject(err);
+          else resolve();
+        });
+      }),
+      new Promise((r) => setTimeout(r, 2000)),
+    ]);
   }
 }
 
@@ -121,16 +244,16 @@ const maxOiBytes = Math.floor(Number(arg('maxOiMB', '256')) * 1024 * 1024);
 const tradeCompactIntervalSec = Math.max(10, Number(arg('tradeCompactIntervalSec', '60')));
 const tradeCompactPriceBucketUsd = Number(arg('tradeCompactPriceBucketUsd', '10'));
 
-const outStream = createAppendStream(outFile);
-const bookStream = createAppendStream(bookOutFile);
-const bookRawStream = createAppendStream(bookRawOutFile);
-const bookBucketStream = createAppendStream(bookBucketOutFile);
-const tradeStream = createAppendStream(tradeOutFile);
-const tradeCompactStream = createAppendStream(tradeCompactOutFile);
-const liquidationStream = createAppendStream(liquidationOutFile);
-const forceOrderStream = createAppendStream(forceOrderOutFile);
-const featureStream = createAppendStream(featureOutFile);
-const oiStream = createAppendStream(oiOutFile);
+const outSink = createJsonlSink(outFile);
+const bookSink = createJsonlSink(bookOutFile);
+const bookRawSink = createJsonlSink(bookRawOutFile);
+const bookBucketSink = createJsonlSink(bookBucketOutFile);
+const tradeSink = createJsonlSink(tradeOutFile);
+const tradeCompactSink = createJsonlSink(tradeCompactOutFile);
+const liquidationSink = createJsonlSink(liquidationOutFile);
+const forceOrderSink = createJsonlSink(forceOrderOutFile);
+const featureSink = createJsonlSink(featureOutFile);
+const oiSink = createJsonlSink(oiOutFile);
 
 const DEPTH_WS = `wss://fstream.binance.com/ws/${symbol}@depth@100ms`;
 const TRADE_WS = `wss://fstream.binance.com/ws/${symbol}@trade`;
@@ -274,6 +397,18 @@ function safeWriteHealth(reason = '') {
     oiFetchErrorCount: state.oi.fetchErrorCount,
     resyncCount1m: state.resyncReasons.length,
     reason,
+    writeSinks: {
+      out: outSink?.stats(),
+      book: bookSink?.stats(),
+      bookRaw: bookRawSink?.stats(),
+      bookBucket: bookBucketSink?.stats(),
+      trade: tradeSink?.stats(),
+      tradeCompact: tradeCompactSink?.stats(),
+      liquidation: liquidationSink?.stats(),
+      forceOrder: forceOrderSink?.stats(),
+      feature: featureSink?.stats(),
+      oi: oiSink?.stats(),
+    },
   };
   try {
     fs.writeFileSync(healthOutFile, JSON.stringify(payload, null, 2));
@@ -573,7 +708,7 @@ async function pollOpenInterest() {
     state.oi.fetchErrorCount = 0;
 
     if (oiOutFile) {
-      writeLine(oiStream, oiOutFile, JSON.stringify({
+      writeLine(oiSink, oiOutFile, JSON.stringify({
         ts: new Date(observedTsMs).toISOString(),
         symbol: symbol.toUpperCase(),
         sourceTag,
@@ -626,7 +761,7 @@ function flushTradeCompact(nowMs, force = false) {
   const cutoffBucketMs = Math.floor(nowMs / (tradeCompactIntervalSec * 1000)) * (tradeCompactIntervalSec * 1000);
   for (const [key, row] of [...state.tradeCompact.entries()]) {
     if (!force && row.bucketTsMs >= cutoffBucketMs) continue;
-    writeLine(tradeCompactStream, tradeCompactOutFile, JSON.stringify({
+    writeLine(tradeCompactSink, tradeCompactOutFile, JSON.stringify({
       ts: new Date(row.bucketTsMs).toISOString(),
       symbol: row.symbol,
       side: row.side,
@@ -708,14 +843,14 @@ function computeAndFlush() {
       asks_bucketed: aggregateToBuckets('ask', mid, bucketSizeUsd),
     };
 
-    if (bookOutFile) writeLine(bookStream, bookOutFile, JSON.stringify({ ...bookRawRow, ...bookBucketRow }));
-    if (enableBookRaw && bookRawOutFile) writeLine(bookRawStream, bookRawOutFile, JSON.stringify(bookRawRow));
-    if (bookBucketOutFile) writeLine(bookBucketStream, bookBucketOutFile, JSON.stringify(bookBucketRow));
+    if (bookOutFile) writeLine(bookSink, bookOutFile, JSON.stringify({ ...bookRawRow, ...bookBucketRow }));
+    if (enableBookRaw && bookRawOutFile) writeLine(bookRawSink, bookRawOutFile, JSON.stringify(bookRawRow));
+    if (bookBucketOutFile) writeLine(bookBucketSink, bookBucketOutFile, JSON.stringify(bookBucketRow));
     state.lastBookWriteMs = nowMs;
   }
 
   if (featureOutFile && nowMs - state.lastFeatureWriteMs >= featureWriteEverySec * 1000) {
-    writeLine(featureStream, featureOutFile, JSON.stringify({
+    writeLine(featureSink, featureOutFile, JSON.stringify({
       ts,
       symbol: symbolUpper,
       sourceTag,
@@ -786,7 +921,8 @@ function computeAndFlush() {
   flushTradeCompact(nowMs);
 
   if (tradeOutFile && state.tradeEvents.length) {
-    for (const t of state.tradeEvents) writeLine(tradeStream, tradeOutFile, JSON.stringify({ ...t, sourceTag }));
+    const batch = state.tradeEvents.map((t) => JSON.stringify({ ...t, sourceTag })).join('\n');
+    writeLine(tradeSink, null, batch);
   }
 
   const liquidationSummary = {
@@ -808,7 +944,7 @@ function computeAndFlush() {
   state.liquidationWriteStats = liquidationSummary;
   state.forceOrderWriteStats = forceOrderSummary;
   if (liquidationOutFile) {
-    writeLine(liquidationStream, liquidationOutFile, JSON.stringify({
+    writeLine(liquidationSink, liquidationOutFile, JSON.stringify({
       ts,
       symbol: symbolUpper,
       sourceTag,
@@ -817,7 +953,7 @@ function computeAndFlush() {
     }));
   }
   if (forceOrderOutFile) {
-    writeLine(forceOrderStream, forceOrderOutFile, JSON.stringify({
+    writeLine(forceOrderSink, forceOrderOutFile, JSON.stringify({
       ts,
       symbol: symbolUpper,
       sourceTag,
@@ -1136,13 +1272,13 @@ function connectForcedOrder(kind, url, socketRefSetter, timerRefGetter, timerRef
 function connectLiquidation() {
   const seq = ++liquidationSocketSeq;
   activeLiquidationSeq = seq;
-  return connectForcedOrder('liquidation', LIQUIDATION_WS, (ws) => { liquidationSocket = ws; }, () => liquidationReconnectTimer, (v) => { liquidationReconnectTimer = v; }, () => activeLiquidationSeq, () => seq, 'liquidation', 'liquidationEvents', 'liquidationCompact', liquidationOutFile, liquidationStream);
+  return connectForcedOrder('liquidation', LIQUIDATION_WS, (ws) => { liquidationSocket = ws; }, () => liquidationReconnectTimer, (v) => { liquidationReconnectTimer = v; }, () => activeLiquidationSeq, () => seq, 'liquidation', 'liquidationEvents', 'liquidationCompact', liquidationOutFile, liquidationSink);
 }
 
 function connectForceOrder() {
   const seq = ++forceOrderSocketSeq;
   activeForceOrderSeq = seq;
-  return connectForcedOrder('forceOrder', FORCEORDER_WS, (ws) => { forceOrderSocket = ws; }, () => forceOrderReconnectTimer, (v) => { forceOrderReconnectTimer = v; }, () => activeForceOrderSeq, () => seq, 'forceOrder', 'forceOrderEvents', 'forceOrderCompact', forceOrderOutFile, forceOrderStream);
+  return connectForcedOrder('forceOrder', FORCEORDER_WS, (ws) => { forceOrderSocket = ws; }, () => forceOrderReconnectTimer, (v) => { forceOrderReconnectTimer = v; }, () => activeForceOrderSeq, () => seq, 'forceOrder', 'forceOrderEvents', 'forceOrderCompact', forceOrderOutFile, forceOrderSink);
 }
 
 function reconnectTrade(reason) {
@@ -1205,18 +1341,21 @@ function shutdown() {
   if (loopTimer) clearInterval(loopTimer);
   if (watchTimer) clearInterval(watchTimer);
   if (stopTimer) clearTimeout(stopTimer);
-  try { outStream?.end(); } catch {}
-  try { bookStream?.end(); } catch {}
-  try { bookRawStream?.end(); } catch {}
-  try { bookBucketStream?.end(); } catch {}
-  try { tradeStream?.end(); } catch {}
-  try { tradeCompactStream?.end(); } catch {}
-  try { liquidationStream?.end(); } catch {}
-  try { forceOrderStream?.end(); } catch {}
-  try { featureStream?.end(); } catch {}
-  try { oiStream?.end(); } catch {}
-  safeWriteHealth('shutdown');
-  process.exit(0);
+  void Promise.allSettled([
+    outSink?.close(),
+    bookSink?.close(),
+    bookRawSink?.close(),
+    bookBucketSink?.close(),
+    tradeSink?.close(),
+    tradeCompactSink?.close(),
+    liquidationSink?.close(),
+    forceOrderSink?.close(),
+    featureSink?.close(),
+    oiSink?.close(),
+  ].filter(Boolean)).then(() => {
+    safeWriteHealth('shutdown');
+    process.exit(0);
+  });
 }
 
 process.on('SIGINT', shutdown);
